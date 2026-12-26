@@ -28,7 +28,7 @@
 
 #include "macosaccessibility.h"
 
-#import <Foundation/Foundation.h>
+#import <Cocoa/Cocoa.h>
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -42,7 +42,9 @@
 namespace
 {
     IMP originalDealloc = nullptr;
+    IMP originalInit = nullptr;
     ptrdiff_t accessibleIdOffset = 0;
+    Ivar synthesizedRoleIvar = nullptr;
     void *(*accessibleCacheInstance)() = nullptr;
     id (*cachedElementForId)(void *, QAccessible::Id) = nullptr;
     void (*removeCachedElement)(void *, QAccessible::Id) = nullptr;
@@ -62,6 +64,51 @@ namespace
         }
         std::free(methods);
         return result;
+    }
+
+    bool isCellWithoutPosition(const QAccessible::Id accessibleId)
+    {
+        QAccessibleInterface *iface = QAccessible::accessibleInterface(accessibleId);
+        if (!iface || iface->tableInterface())
+            return false;
+
+        const QAccessibleTableCellInterface *cell = iface->tableCellInterface();
+        return cell && ((cell->rowIndex() < 0) || (cell->columnIndex() < 0));
+    }
+
+    id initElement(id element, SEL selector, const QAccessible::Id accessibleId, NSString *role)
+    {
+        const auto init = reinterpret_cast<id (*)(id, SEL, QAccessible::Id, NSString *)>(originalInit);
+        if (role || !isCellWithoutPosition(accessibleId))
+            return init(element, selector, accessibleId, role);
+
+        // Qt skips the native row lookup for elements that have a synthesized role.
+        // Clear the role afterwards, because this element represents a real cell.
+        element = init(element, selector, accessibleId, NSAccessibilityCellRole);
+        object_setIvar(element, synthesizedRoleIvar, nil);
+        return element;
+    }
+
+    void installCellPositionCheck(const Class cls)
+    {
+        // A cell in a collapsed tree branch is still valid but reports row -1. Qt's
+        // Cocoa bridge uses that row as an array index when it creates the native
+        // element, even if it does so only to announce that the cell is deleted.
+        // The resulting NSRangeException terminates the application.
+        // Fixed in Qt by qtbase commit 88ec483ce84d. Qt 6.12.1 is still affected.
+        if (originalInit)
+            return;
+
+        const Method init = findOwnMethod(cls, sel_registerName("initWithId:role:"));
+        const Ivar synthesizedRole = class_getInstanceVariable(cls, "synthesizedRole");
+        if (!init || !synthesizedRole || (ivar_getTypeEncoding(synthesizedRole)[0] != '@'))
+        {
+            qWarning("Cannot install Qt Cocoa accessibility cell position workaround");
+            return;
+        }
+
+        synthesizedRoleIvar = synthesizedRole;
+        originalInit = method_setImplementation(init, reinterpret_cast<IMP>(initElement));
     }
 
     void deallocElement(id element, SEL selector)
@@ -104,6 +151,13 @@ namespace
 
 void MacUtils::initializeAccessibilityWorkaround()
 {
+    const Class cls = NSClassFromString(@"QMacAccessibilityElement");
+    if (!cls)
+        return;
+
+    // Qt versions without the cache cleanup handled below need this check as well.
+    installCellPositionCheck(cls);
+
     // Qt's Cocoa bridge deletes borrowed IDs during native table-cell replacement
     // and row/column cleanup. This invalidates selectedItems() and the table's
     // child cache. Only patch when the private runtime layout matches:
@@ -111,15 +165,12 @@ void MacUtils::initializeAccessibilityWorkaround()
     if (originalDealloc)
         return;
 
-    const Class cls = NSClassFromString(@"QMacAccessibilityElement");
-    if (!cls)
-        return;
-
     const Ivar accessibleId = class_getInstanceVariable(cls, "axid");
     const Method managedByParent = findOwnMethod(cls, sel_registerName("isManagedByParent"));
     const Method dealloc = findOwnMethod(cls, sel_registerName("dealloc"));
     const Method removeElements = findOwnMethod(object_getClass(cls), sel_registerName("removeElementsFromCache:"));
-    // Qt versions before 6.9.1 have no shared-ID cache cleanup and are not affected.
+    // Qt versions before 6.9.1 and from 6.12.1 on have no shared-ID cache cleanup
+    // and are not affected.
     if (!removeElements)
         return;
 
